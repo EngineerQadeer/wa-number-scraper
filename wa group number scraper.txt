@@ -1,0 +1,283 @@
+/**
+ * WhatsApp Web – Live Capture & CSV Export (Manual Scroll Version)
+ *
+ * What it does
+ * - Adds a floating panel with a live counter and buttons (Start/Pause, Download, Reset, Close)
+ * - Captures participants that appear as YOU manually scroll the Group info list
+ * - De-duplicates entries and shows a running total
+ * - Downloads a CSV when you click Download
+ *
+ * Usage
+ * 1) Open the target GROUP CHAT in WhatsApp Web (web.whatsapp.com).
+ * 2) Open DevTools → Console and paste this entire script, press Enter.
+ * 3) Click "Start capture" in the floating panel. If Group info isn’t open, the script will try to open it.
+ * 4) Manually scroll the participants list from top to bottom. The counter will increase as new rows render.
+ * 5) Click "Download CSV" any time to save what’s been captured so far.
+ *
+ * Notes
+ * - This script avoids brittle class names; it uses roles, testids, and visible text heuristics.
+ * - Respect WhatsApp ToS and privacy laws. Use only in groups you manage.
+ */
+
+(() => {
+  /********************* DOM helpers *************************/
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  async function waitFor({ selector, predicate, root = document, timeout = 15000, interval = 150 }) {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (selector) {
+        const el = root.querySelector(selector);
+        if (el) return el;
+      }
+      if (predicate) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          try { if (predicate(node)) return node; } catch {}
+        }
+      }
+      await sleep(interval);
+    }
+    throw new Error(`Timeout waiting for ${selector || 'predicate match'}`);
+  }
+
+  function isGroupInfoDrawer(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    const txt = el.innerText || '';
+    const looksLikeDialog = el.getAttribute('role') === 'dialog' || /group info/i.test(el.getAttribute('aria-label') || '');
+    const hasKeyWords = /group info|participants|about this group/i.test(txt);
+    return looksLikeDialog || hasKeyWords;
+  }
+
+  function csvEscape(v) { return '"' + String(v ?? '').replaceAll('"', '""') + '"'; }
+
+  function downloadCsv(filename, text) {
+    const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; document.body.appendChild(a); a.click();
+    document.body.removeChild(a); URL.revokeObjectURL(url);
+  }
+
+  /********************* Floating UI *************************/
+  const panel = document.createElement('div');
+  panel.style.cssText = [
+    'position:fixed', 'top:12px', 'right:12px', 'z-index:999999', 'background:#111', 'color:#fff',
+    'padding:12px', 'border-radius:12px', 'box-shadow:0 6px 18px rgba(0,0,0,.3)', 'font:14px/1.4 system-ui, sans-serif',
+    'width:260px', 'opacity:0.95'
+  ].join(';');
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <strong>WA Group Capture</strong>
+      <button id="wag-close" style="background:transparent;border:0;color:#bbb;font-size:18px;cursor:pointer">×</button>
+    </div>
+    <div style="margin-bottom:8px">Status: <span id="wag-status">Idle</span></div>
+    <div style="margin-bottom:8px">Captured: <strong id="wag-count">0</strong></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="wag-start" style="flex:1;border:0;border-radius:10px;padding:8px;cursor:pointer">Start capture</button>
+      <button id="wag-pause" style="flex:1;border:0;border-radius:10px;padding:8px;cursor:pointer">Pause</button>
+      <button id="wag-download" style="flex:1;border:0;border-radius:10px;padding:8px;cursor:pointer">Download CSV</button>
+      <button id="wag-reset" style="flex:1;border:0;border-radius:10px;padding:8px;cursor:pointer">Reset</button>
+    </div>
+    <div style="margin-top:8px;font-size:12px;color:#aaa">Open <em>Group info</em>, then scroll the participant list. I’ll record as they load.</div>
+  `;
+  document.body.appendChild(panel);
+
+  const qs = (sel) => panel.querySelector(sel);
+  const elStatus = qs('#wag-status');
+  const elCount = qs('#wag-count');
+  const btnStart = qs('#wag-start');
+  const btnPause = qs('#wag-pause');
+  const btnDownload = qs('#wag-download');
+  const btnReset = qs('#wag-reset');
+  qs('#wag-close').onclick = () => { stopCapture(); panel.remove(); };
+
+  /********************* Capture state *************************/
+  const store = new Map(); // key -> record
+  let drawer;
+  let participantsRoot;
+  let observer;
+  let drawerObserver; // watches for replacements inside the drawer
+  let scrollHandler;   // stored scroll handler so we can remove it later
+  let scanInterval;    // periodic fallback scanner
+  let capturing = false;
+
+  function currentGroupName() {
+    const el = document.querySelector('#main header [title], #main header [dir="auto"], [aria-label*="Group info" i] h1, [aria-label*="Group info" i] h2');
+    return (el?.getAttribute('title') || el?.textContent || 'WhatsApp Group').trim();
+  }
+
+  function locateParticipantsRoot() {
+    if (!drawer) return null;
+    // Prefer a container near a title like "Participants (N)"
+    const titleNodes = Array.from(drawer.querySelectorAll('*')).filter(el => /participants\s*\(\d+\)/i.test(el.textContent || ''));
+    for (const t of titleNodes) {
+      const list = t.closest('[role="dialog"],[aria-label]')?.querySelector('[role="list"], [aria-label*="participants" i], [data-testid*="participants" i]');
+      if (list) return list;
+    }
+    // Fallback: biggest scrollable within drawer
+    const scrollables = Array.from(drawer.querySelectorAll('div')).filter(el => el.scrollHeight > el.clientHeight + 50);
+    return scrollables.sort((a,b) => b.scrollHeight - a.scrollHeight)[0] || drawer;
+  }
+
+  function getRowNodes() {
+    if (!participantsRoot) return [];
+    const byRole = Array.from(participantsRoot.querySelectorAll('[role="listitem"]'));
+    if (byRole.length > 3) return byRole;
+    const cells = Array.from(participantsRoot.querySelectorAll('[data-testid*="cell" i], [data-testid*="chatlist" i] > div'));
+    if (cells.length > 3) return cells;
+    return Array.from(participantsRoot.querySelectorAll('div')).filter(el => el.querySelector('img'));
+  }
+
+  function extractFromRow(row) {
+    const text = (row.innerText || '').trim();
+    if (!text) return null;
+    if (/invite via link|search|add participants|group settings/i.test(text)) return null;
+
+    const nameEl = row.querySelector('[data-testid*="cell-title" i], [dir="auto"], span[title]');
+    const name = nameEl?.textContent?.trim() || '';
+    if (!name) return null;
+
+    const secondaryEl = row.querySelector('[data-testid*="cell-subtitle" i], [title][dir]');
+    const secondary = secondaryEl?.getAttribute('title') || secondaryEl?.textContent || '';
+
+    const phoneMatch = (name + ' ' + secondary).match(/(\+?\d[\d\s-]{6,}\d)/);
+    const phone = phoneMatch ? phoneMatch[1].replace(/[^+\d]/g, '') : '';
+
+    const img = row.querySelector('img[src]');
+    const imgUrl = img?.getAttribute('src') || '';
+
+    let status = '';
+    const statusCandidate = row.querySelector('[data-testid*="cell-subtitle" i] [dir="auto"], [role="listitem"] [dir="auto"]:nth-of-type(2)');
+    if (statusCandidate) status = statusCandidate.getAttribute('title') || statusCandidate.textContent || '';
+
+    const record = {
+      num: phone || 'UNKNOWN',
+      namenum: phone ? name : (/(\d{6,})/.test(name) ? name : 'IN_CONTACTS'),
+      name,
+      img: imgUrl || 'No Pic',
+      status: status || 'NONE'
+    };
+    const key = phone || (name + '|' + (status || ''));
+    return { key, record };
+  }
+
+  function scanOnce() {
+    const rows = getRowNodes();
+    let added = 0;
+    for (const r of rows) {
+      const ex = extractFromRow(r);
+      if (!ex) continue;
+      if (!store.has(ex.key)) { store.set(ex.key, ex.record); added++; }
+    }
+    if (added) updateCount();
+  }
+
+  function updateCount() {
+    elCount.textContent = String(store.size);
+  }
+
+  function startObserver() {
+    if (!participantsRoot || observer) return;
+    // MutationObserver on the container to detect new rows being added
+    observer = new MutationObserver(() => { if (capturing) scanOnce(); });
+    observer.observe(participantsRoot, { childList: true, subtree: true });
+
+    // store a reference to the handler so we can remove it later
+    scrollHandler = () => { if (capturing) scanOnce(); };
+    participantsRoot.addEventListener('scroll', scrollHandler, { passive: true });
+  }
+
+  function stopObserver() {
+    if (observer) { observer.disconnect(); observer = null; }
+    if (participantsRoot && scrollHandler) {
+      try { participantsRoot.removeEventListener('scroll', scrollHandler, { passive: true }); } catch {}
+      scrollHandler = null;
+    }
+  }
+
+  function startDrawerWatcher() {
+    if (!drawer) return;
+    if (drawerObserver) return;
+    drawerObserver = new MutationObserver(() => {
+      // drawer content may be re-rendered by WhatsApp; re-locate the participantsRoot
+      const newRoot = locateParticipantsRoot();
+      if (newRoot && newRoot !== participantsRoot) {
+        stopObserver();
+        participantsRoot = newRoot;
+        if (capturing) startObserver();
+        // extra scan in case nodes are already present
+        if (capturing) scanOnce();
+      }
+    });
+    drawerObserver.observe(drawer, { childList: true, subtree: true });
+  }
+
+  function stopDrawerWatcher() {
+    if (drawerObserver) { drawerObserver.disconnect(); drawerObserver = null; }
+  }
+
+  async function ensureDrawer() {
+    const open = Array.from(document.querySelectorAll('[role="dialog"], [aria-label*="Group info" i]')).find(isGroupInfoDrawer);
+    if (open) { drawer = open; return; }
+    const header = document.querySelector('#main header, [data-testid="conversation-header"]');
+    if (header) header.click();
+    drawer = await waitFor({ predicate: isGroupInfoDrawer, timeout: 20000 }).catch(() => null);
+    if (drawer) startDrawerWatcher();
+  }
+
+  function toCsvText() {
+    const data = Array.from(store.values());
+    const group = currentGroupName();
+    const header = ['num','namenum','name','img','status'];
+    let text = '';
+    text += 'Whatsapp Contacts' + '\r\n\r\n';
+    text += `Group Name : ${group}\r\nNumber of participants : ${data.length}\r\n\r\n`;
+    text += header.join(',') + '\r\n';
+    for (const row of data) text += header.map(k => csvEscape(row[k])).join(',') + '\r\n';
+    return { text, filename: 'WAGroup_' + group.replace(/[\s\n\t]+/g, '_').replace(/[^\w.-]+/g, '') + '.csv' };
+  }
+
+  async function startCapture() {
+    elStatus.textContent = 'Preparing…';
+    await ensureDrawer();
+    participantsRoot = locateParticipantsRoot();
+    if (!participantsRoot) {
+      elStatus.textContent = 'Open Group info first';
+      return;
+    }
+    capturing = true;
+    elStatus.textContent = 'Capturing (scroll the list)';
+    startObserver();
+    // fallback: periodic scan in case mutations/scrolls are missed
+    if (!scanInterval) scanInterval = setInterval(() => { if (capturing) scanOnce(); }, 800);
+    // initial scan
+    scanOnce();
+  }
+
+  function pauseCapture() {
+    capturing = false; elStatus.textContent = 'Paused';
+  }
+
+  function stopCapture() {
+    capturing = false; stopObserver(); stopDrawerWatcher();
+    if (scanInterval) { clearInterval(scanInterval); scanInterval = null; }
+    elStatus.textContent = 'Stopped';
+  }
+
+  function resetCapture() {
+    store.clear(); updateCount(); elStatus.textContent = 'Idle';
+  }
+
+  function downloadNow() {
+    const { text, filename } = toCsvText();
+    downloadCsv(filename, text);
+  }
+
+  btnStart.onclick = startCapture;
+  btnPause.onclick = () => capturing ? pauseCapture() : startCapture();
+  btnDownload.onclick = downloadNow;
+  btnReset.onclick = resetCapture;
+
+})();
